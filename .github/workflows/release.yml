@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  schedule:
+    - cron: "0 18 * * 5" # At 18:00 on Friday.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semantic_release:
+    name: Semantic Release
+    runs-on: ubuntu-latest
+    # semantic-release pushes the release tag.
+    permissions:
+      contents: write
+    outputs:
+      new_release_published: ${{ steps.semantic.outputs.new_release_published }}
+      new_release_git_tag: ${{ steps.semantic.outputs.new_release_git_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Configuration
+        run: |
+          cat > .releaserc.yml <<'EOF'
+          branches:
+            - main
+          plugins:
+            - - '@semantic-release/commit-analyzer'
+              - releaseRules:
+                  - type: chore
+                    scope: deps
+                    release: patch
+          EOF
+
+      - name: Semantic release
+        id: semantic
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
+        with:
+          # Pinned, or the action installs the latest semantic-release on every run.
+          semantic_version: 25.0.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  goreleaser:
+    name: GoReleaser
+    needs: semantic_release
+    if: needs.semantic_release.outputs.new_release_published == 'true'
+    runs-on: ubuntu-latest
+    # Holds the GPG key that signs releases, and only deploys from main.
+    environment:
+      name: release
+      deployment: false
+    # GoReleaser creates the GitHub release and uploads its assets.
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Build the tagged commit even when main moved on since semantic-release tagged it.
+          ref: ${{ needs.semantic_release.outputs.new_release_git_tag }}
+          # Allow goreleaser to access older tag information.
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Import GPG key
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
+        id: import_gpg
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.PASSPHRASE }}
+
+      # Not goreleaser-action: it checks the binary only against the same release's checksums.txt.
+      - name: Install GoReleaser
+        env:
+          GORELEASER_URL: https://github.com/goreleaser/goreleaser/releases/download/v2.20.2/goreleaser_Linux_x86_64.tar.gz
+          GORELEASER_SHA256: f3d24969a7389a46613875711d15a96d8f6ef1553d84c6ace09d69ac1e7d44c0
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/goreleaser.tar.gz" "$GORELEASER_URL"
+          echo "$GORELEASER_SHA256  $RUNNER_TEMP/goreleaser.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/goreleaser.tar.gz" -C "$RUNNER_TEMP" goreleaser
+
+      - name: Run GoReleaser
+        run: '"$RUNNER_TEMP/goreleaser" release --clean'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
+          GORELEASER_CURRENT_TAG: ${{ needs.semantic_release.outputs.new_release_git_tag }}
+
+  oci:
+    name: OCI
+    needs: [semantic_release, goreleaser]
+    runs-on: ubuntu-latest
+    # Reads the release assets and pushes them to ghcr.io for OpenTofu's oci_mirror installation method.
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Setup ORAS
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+
+      - name: Push to ghcr.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.semantic_release.outputs.new_release_git_tag }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          prefix=terraform-provider-glide_${version}_
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --pattern '*_SHA256SUMS'
+          sha256sum --check --ignore-missing "${prefix}SHA256SUMS"
+          # The layout follows https://opentofu.org/docs/cli/oci_registries/provider-mirror/: an index of one manifest
+          # per platform, each holding the release zip as its only layer.
+          platforms=()
+          for zip in "$prefix"*.zip; do
+            platform=${zip#"$prefix"}
+            platform=${platform%.zip}
+            oras push --oci-layout "layout:$platform" --artifact-type application/vnd.opentofu.provider-target \
+              --artifact-platform "${platform/_//}" "$zip:archive/zip"
+            platforms+=("$platform")
+          done
+          oras manifest index create --oci-layout "layout:$version" --artifact-type application/vnd.opentofu.provider \
+            --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "${platforms[@]}"
+          oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          oras cp --from-oci-layout "layout:$version" "ghcr.io/$GITHUB_REPOSITORY:$version"
