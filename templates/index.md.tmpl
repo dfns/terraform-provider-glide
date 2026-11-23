@@ -1,0 +1,22 @@
+---
+page_title: "Provider: Glide"
+description: |-
+  The Glide provider manages access providers and rules in Glide, Dfns Privileged Access Management.
+---
+
+# Glide Provider
+
+The Glide provider manages access providers and rules in Glide, Dfns Privileged Access Management, through Glide's governance API.
+
+## Authentication
+
+The governance API sits behind an Amazon API Gateway with IAM authorization, so the provider signs every request with
+AWS SigV4. It finds credentials the way the AWS CLI does: environment variables, shared configuration and credentials
+files (including `AWS_PROFILE` and SSO), and instance or task roles. The caller needs `execute-api:Invoke` on the
+governance API.
+
+## Example Usage
+
+{{ tffile "examples/provider/provider.tf" }}
+
+{{ .SchemaMarkdown | trimspace }}
